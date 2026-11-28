@@ -1,0 +1,79 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index bc47112..344ecdf 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -3582,6 +3582,50 @@ hg_twrp_thread(void *arg, __unused wait_result_t wr)
+ 	}
+ }
+ 
++/*
++ * (0342) Power off and restart, from the iOS 18 series' 9195-9196 (wardevsa/ios-a5xelte, herolte-ios18). Neither had a
++ * platform path on the S7: PEHaltRestart() came back and halt_all_cpus() spun in while (1) with the screen dark, one
++ * core flat out, until the battery ran out. Off is Samsung's exynos-reboot.c: PS_HOLD_CONTROL (PMU +0x330c) bit 8 low
++ * and the PMIC drops the rails. With a charger in, the PMIC keeps them: after 2 s the bootloader's charging screen
++ * (REBOOT_MODE_CHARGING) and SWRESET. Restart is the SWRESET herotwrp uses, without a reboot mode. The PMU is mapped at
++ * boot, next to the herotwrp check: nothing is mapped this late. Called from halt_all_cpus() (osfmk/arm64/machine_routines.c).
++ */
++static vm_offset_t hp_pmu;
++
++void herolte_power_down(int restart);
++
++void
++herolte_power_down(int restart)
++{
++	vm_offset_t pmu = hp_pmu;
++
++	printf("HEROLTE POWER: %s\n", restart ? "restart (SWRESET)" : "power off (PS_HOLD low)");
++	if (pmu) {
++		__asm__ volatile ("dsb sy" ::: "memory");
++		if (restart) {
++			hg_wr(pmu, 0x80c, 0);                   /* INFORM3: no reboot mode, a normal boot */
++			__asm__ volatile ("dsb sy" ::: "memory");
++			hg_wr(pmu, 0x400, 1);                   /* SWRESET */
++		} else {
++			hg_wr(pmu, 0x330c, hg_rd(pmu, 0x330c) & ~(1u << 8));
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++	}
++	uint64_t until = mach_absolute_time() + 2ull * 26000000ull;
++	while (mach_absolute_time() < until) {
++	}
++	if (!restart && pmu) {
++		hg_wr(pmu, 0x808, 0x12345678);          /* INFORM2 */
++		hg_wr(pmu, 0x80c, 0x12345673);          /* INFORM3: REBOOT_MODE_PREFIX | REBOOT_MODE_CHARGING */
++		__asm__ volatile ("dsb sy" ::: "memory");
++		hg_wr(pmu, 0x400, 1);                   /* SWRESET */
++		__asm__ volatile ("dsb sy" ::: "memory");
++	}
++	for (;;) {
++		__builtin_arm_wfi();
++	}
++}
++
+ /*
+  * Boot-arg herowifi=1, the first step of Wi-Fi: the BCM4359 is on PCIe channel 0 (FSYS1), as Linux's pci-exynos.c brings it up.
+  * In its order and with its timing: the chip gets #PERST high about 20 ms before the link starts, not half a minute, and Samsung's
+@@ -3815,6 +3859,7 @@ herolte_gpu_probe(void)
+ 	if (kernel_thread_start(hg_bus_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
++	hp_pmu = ml_io_map(0x105c0000u, 0x4000);              /* (0342) for herolte_power_down() */
+ 	if (PE_parse_boot_argn("herotwrp", &twrp, sizeof(twrp)) && twrp > 0 &&
+ 	    kernel_thread_start(hg_twrp_thread, (void *)(uintptr_t)twrp, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index e4c15f2..0e4fc5c 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -753,6 +753,11 @@ halt_all_cpus(boolean_t reboot)
+ 		printf("CPU halted\n");
+ 		PEHaltRestart(kPEHaltCPU);
+ 	}
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	/* (0342) a real power off / restart (PS_HOLD, SWRESET) instead of a core spinning here until the battery ran out */
++	extern void herolte_power_down(int restart);
++	herolte_power_down(reboot ? 1 : 0);
++#endif
+ 	while (1) {
+ 		;
+ 	}
