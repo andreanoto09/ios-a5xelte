@@ -1,0 +1,134 @@
+diff --git a/bsd/dev/herolte_touch.c b/bsd/dev/herolte_touch.c
+index a2772e1..0cd8fba 100644
+--- a/bsd/dev/herolte_touch.c
++++ b/bsd/dev/herolte_touch.c
+@@ -384,6 +384,121 @@ pm_touch_power_on(void)
+ 
+ static vm_offset_t apm_pmu, apm_mbox;
+ 
++/*
++ * (0343) The APM firmware into its SRAM, as Linux's mailbox-exynos8.c firmware_update(): only a warm restart from
++ * Linux (TWRP) left it there. After a real power off (0342) or a forced reset the SRAM holds noise, the M3 never
++ * answers and the touchscreen has no supply ("no supply; stopping"). The firmware is the BIN block's "APMFW" of the
++ * ECT that S-Boot leaves at 0xa0000000 on every boot (outside XNU's RAM, tools/herolte-adt-ram-banks.py). ECT layout
++ * (ect_parser.c): "PARA", version, total size, number of blocks, then per block a string (u32 length without the
++ * NUL, the bytes, padded to 4) and a u32 offset from the ECT start; the BIN block is parser version, version, number
++ * of binaries, then per binary a string and an offset from the block, where the size (u32) and the bytes are.
++ * Copied with 32-bit writes (memcpy_integer) only if the SRAM differs; read back. herotouchapmfw=0: never.
++ */
++#define APM_SRAM_PA     0x11200000u
++#define APM_SRAM_SIZE   0x40000u
++#define ECT_PA          0xa0000000u
++#define ECT_MAP_MAX     0x800000u       /* 0xa0000000-0xa0800000 is left out of XNU's RAM */
++
++static bool
++ect_string(vm_offset_t ect, uint32_t size, uint32_t *pos, char *out, uint32_t out_len)
++{
++	if (*pos + 4 > size) {
++		return false;
++	}
++	uint32_t len = ht_rd(ect, *pos);
++	*pos += 4;
++	if (len > 64 || *pos + len + 1 > size) {
++		return false;
++	}
++	for (uint32_t i = 0; i < out_len; i++) {
++		out[i] = i < len ? *(volatile const char *)(ect + *pos + i) : 0;
++	}
++	len++;                                          /* the NUL */
++	*pos += (len + 3) & ~3u;
++	return true;
++}
++
++static bool
++ect_find(vm_offset_t ect, uint32_t size, uint32_t pos, uint32_t count, const char *name, uint32_t *offset)
++{
++	char s[16];
++	for (uint32_t i = 0; i < count && i < 64; i++) {
++		if (!ect_string(ect, size, &pos, s, sizeof(s) - 1) || pos + 4 > size) {
++			return false;
++		}
++		s[sizeof(s) - 1] = 0;
++		uint32_t off = ht_rd(ect, pos);
++		pos += 4;
++		uint32_t k = 0;
++		while (name[k] && s[k] == name[k]) {
++			k++;
++		}
++		if (!name[k] && !s[k]) {
++			*offset = off;
++			return true;
++		}
++	}
++	return false;
++}
++
++static void
++apm_load_firmware(void)
++{
++	int enabled = 1;
++	PE_parse_boot_argn("herotouchapmfw", &enabled, sizeof(enabled));
++	if (!enabled) {
++		return;
++	}
++	vm_offset_t ect = ml_io_map(ECT_PA, 0x1000);
++	if (!ect || ht_rd(ect, 0) != 0x41524150u) {    /* "PARA" */
++		printf("HEROLTE APM: no ECT at %#x (%#x): firmware left as found\n", ECT_PA, ect ? ht_rd(ect, 0) : 0);
++		return;
++	}
++	uint32_t size = ht_rd(ect, 8), blocks = ht_rd(ect, 12);
++	if (size < 16 || size > ECT_MAP_MAX) {
++		printf("HEROLTE APM: ECT size %#x unexpected: firmware left as found\n", size);
++		return;
++	}
++	ect = ml_io_map(ECT_PA, (size + 0xfffu) & ~0xfffu);
++	uint32_t bin = 0, fw = 0;
++	if (!ect || !ect_find(ect, size, 16, blocks, "BIN", &bin) || bin + 12 > size ||
++	    !ect_find(ect, size, bin + 12, ht_rd(ect, bin + 8), "APMFW", &fw) || bin + fw + 4 > size) {
++		printf("HEROLTE APM: no APMFW in the ECT (size %#x, %u blocks): firmware left as found\n", size, blocks);
++		return;
++	}
++	uint32_t src = bin + fw + 4, len = ht_rd(ect, bin + fw);
++	if (len == 0 || len > APM_SRAM_SIZE || src + len > size) {
++		printf("HEROLTE APM: APMFW size %#x unexpected: firmware left as found\n", len);
++		return;
++	}
++	vm_offset_t sram = ml_io_map(APM_SRAM_PA, APM_SRAM_SIZE);
++	if (!sram) {
++		printf("HEROLTE APM: SRAM mapping failed\n");
++		return;
++	}
++	uint32_t words = (len + 3) / 4, differ = 0;
++	for (uint32_t i = 0; i < words; i++) {
++		if (ht_rd(sram, i * 4) != ht_rd(ect, src + i * 4)) {
++			differ++;
++		}
++	}
++	if (!differ) {
++		printf("HEROLTE APM: SRAM already holds APMFW (%u bytes)\n", len);
++		return;
++	}
++	for (uint32_t i = 0; i < words; i++) {
++		ht_wr(sram, i * 4, ht_rd(ect, src + i * 4));
++	}
++	uint32_t bad = 0;
++	for (uint32_t i = 0; i < words; i++) {
++		if (ht_rd(sram, i * 4) != ht_rd(ect, src + i * 4)) {
++			bad++;
++		}
++	}
++	printf("HEROLTE APM: APMFW %u bytes from the ECT into SRAM (%u words differed, %u after the copy); vectors %08x %08x\n",
++	    len, differ, bad, ht_rd(sram, 0), ht_rd(sram, 4));
++}
++
+ static bool
+ apm_start(void)
+ {
+@@ -395,6 +510,7 @@ apm_start(void)
+ 	}
+ 	uint32_t opt = ht_rd(apm_pmu, APM_OPTION);
+ 	if (!(opt & (1u << 15))) {
++		apm_load_firmware();                    /* (0343) while the M3 is held */
+ 		printf("HEROLTE APM: releasing the M3 in 11 s (config=%#x option=%#x)\n",
+ 		    ht_rd(apm_pmu, APM_CONFIG), opt);
+ 		ht_checkpoint();
